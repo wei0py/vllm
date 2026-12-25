@@ -328,10 +328,6 @@ class SchedulerOutput:
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None
 
-    # Optional platform-specific KV format decisions for this step.
-    # Each entry is (storage format, convert resident pages before writing).
-    kv_cache_request_formats: dict[str, tuple[str, bool]] | None = None
-
     # Dynamic speculative decoding: optimal K chosen by scheduler.
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
@@ -345,6 +341,10 @@ class SchedulerOutput:
     # when the step schedules no tokens but frees encoder cache entries.
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
+
+    # Optional platform-specific KV format decisions for this step.
+    # Each entry is (storage format, convert resident pages before writing).
+    kv_cache_request_formats: dict[str, tuple[str, bool]] | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
