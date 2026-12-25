@@ -241,6 +241,16 @@ class KVConnectorBlockState:
         return self.resolve_block_ids(req_id)
 
 
+@dataclass(slots=True)
+class KVCachePackedMetadata:
+    # Logical block ID to base storage unit and optional refinement unit.
+    page_updates: dict[int, tuple[int, int]]
+    # Base unit, refinement unit, and number of resident tokens to convert.
+    downshifts: list[tuple[int, int, int]]
+    used_units: int
+    used_pages: int
+
+
 @dataclass
 class SchedulerOutput:
     # list of the requests that are scheduled for the first time.
@@ -345,6 +355,7 @@ class SchedulerOutput:
     # Optional platform-specific KV format decisions for this step.
     # Each entry is (storage format, convert resident pages before writing).
     kv_cache_request_formats: dict[str, tuple[str, bool]] | None = None
+    kv_cache_packed_metadata: KVCachePackedMetadata | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

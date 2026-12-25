@@ -425,6 +425,10 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    def get_num_free_blocks_for_request(self, request: Request) -> int:
+        """Available logical blocks for this request's storage format."""
+        return self.block_pool.get_num_free_blocks()
+
     def allocate_slots(
         self,
         request: Request,
@@ -594,7 +598,7 @@ class KVCacheManager:
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
-                required_blocks - self.block_pool.get_num_free_blocks()
+                required_blocks - self.get_num_free_blocks_for_request(request)
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
@@ -633,7 +637,9 @@ class KVCacheManager:
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
+        available_blocks = (
+            self.get_num_free_blocks_for_request(request) - reserved_blocks
+        )
         required_blocks = num_blocks_to_allocate + watermark_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
