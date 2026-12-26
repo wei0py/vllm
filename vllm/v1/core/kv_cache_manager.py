@@ -425,9 +425,9 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
-    def get_num_free_blocks_for_request(self, request: Request) -> int:
-        """Available logical blocks for this request's storage format."""
-        return self.block_pool.get_num_free_blocks()
+    def has_storage_for_request(self, request: Request, num_tokens: int) -> bool:
+        """Check platform storage limits beyond the logical block pool."""
+        return True
 
     def allocate_slots(
         self,
@@ -597,8 +597,10 @@ class KVCacheManager:
                 prefill_end=prefill_end,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
+            if not self.has_storage_for_request(request, full_num_tokens):
+                return None
             full_sequence_shortfall = (
-                required_blocks - self.get_num_free_blocks_for_request(request)
+                required_blocks - self.block_pool.get_num_free_blocks()
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
@@ -637,9 +639,9 @@ class KVCacheManager:
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = (
-            self.get_num_free_blocks_for_request(request) - reserved_blocks
-        )
+        if not self.has_storage_for_request(request, num_tokens_need_slot):
+            return None
+        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
         required_blocks = num_blocks_to_allocate + watermark_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
