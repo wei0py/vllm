@@ -243,10 +243,10 @@ class KVConnectorBlockState:
 
 @dataclass(slots=True)
 class KVCachePackedMetadata:
-    # Logical block ID to base storage unit and optional refinement unit.
-    page_updates: dict[int, tuple[int, int]]
-    # Base unit, refinement unit, and number of resident tokens to convert.
-    downshifts: list[tuple[int, int, int]]
+    # Logical block ID to ordered physical storage units.
+    page_updates: dict[int, tuple[int, ...]]
+    # Old storage units and the number of resident tokens to convert.
+    downshifts: list[tuple[tuple[int, ...], int]]
     used_units: int
     used_pages: int
 
