@@ -24,16 +24,19 @@ from tests.v1.attention.utils import (
     dense_kv_cache_views,
 )
 from tests.v1.core.utils import (
+    create_requests,
     full_layer,
     mamba_layer,
     new_kv_cache_group,
     new_kv_cache_spec,
+    new_mamba_spec,
 )
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -60,7 +63,9 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
+    compute_layer_kv_cache_shape_bytes,
     compute_layout_strides,
+    group_kernel_blocks,
 )
 from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.attn_utils import (
@@ -77,6 +82,7 @@ from vllm.v1.worker.utils import (
     customize_attention_spec,
     map_kv_caches_to_kernel_blocks,
     prepare_kernel_block_sizes,
+    select_common_block_size,
 )
 
 
@@ -1345,6 +1351,196 @@ def test_split_group_maps_manager_block_table():
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
     table = group.build_metadata(metadata)
     assert table.tolist() == [[0, 1, 2, 3, 8, 9, 10, 11]]
+
+
+_HYBRID_LOGICAL_BLOCK = 640
+_FIA_KERNEL_BLOCK = 128
+_KERNEL_PAGES_PER_LOGICAL = _HYBRID_LOGICAL_BLOCK // _FIA_KERNEL_BLOCK
+
+
+def _hybrid_128_backend():
+    """FIA-style backend: 128-token kernel pages, not the 640-token hybrid page."""
+    return SimpleNamespace(
+        get_builder_cls=lambda: _TableBuilder,
+        get_supported_kernel_block_sizes=lambda _=None: [_FIA_KERNEL_BLOCK],
+        get_supported_kernel_block_sizes_for_layers=lambda *_: [_FIA_KERNEL_BLOCK],
+        get_name=lambda: "FIA128",
+        customize_spec=lambda spec: spec,
+    )
+
+
+def _hybrid_attn_spec():
+    return AttentionSpec(
+        block_size=_HYBRID_LOGICAL_BLOCK,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.bfloat16,
+    )
+
+
+def _hybrid_kernel_group():
+    spec = _hybrid_attn_spec()
+    group = AttentionGroup(_hybrid_128_backend(), ["layer.0"], spec, 0)
+    group.create_metadata_builders(
+        _VLLM_CONFIG,
+        "cpu",
+        kernel_block_size=_FIA_KERNEL_BLOCK,
+        kv_cache_group=_kv_cache_group(group),
+    )
+    return group
+
+
+def test_640_logical_block_expands_to_five_128_kernel_pages():
+    """Hybrid admission stays at 640 tokens; a backend that only takes 128-token
+    pages sees five kernel pages per logical block."""
+    spec = _hybrid_attn_spec()
+    backend = _hybrid_128_backend()
+    assert (
+        select_common_block_size(_HYBRID_LOGICAL_BLOCK, [backend], [spec])
+        == _FIA_KERNEL_BLOCK
+    )
+
+    attn_group = AttentionGroup(backend, ["attn"], spec, 0)
+    gdn_spec = new_mamba_spec(block_size=_HYBRID_LOGICAL_BLOCK)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["attn"], spec),
+            new_kv_cache_group(["gdn"], mamba_layer(gdn_spec)),
+        ],
+    )
+    # Attention splits to 128; the GDN/mamba group keeps the hybrid page.
+    assert prepare_kernel_block_sizes(kv_cache_config, [[attn_group], []]) == [
+        _FIA_KERNEL_BLOCK,
+        _HYBRID_LOGICAL_BLOCK,
+    ]
+
+    shape = compute_layer_kv_cache_shape_bytes(
+        spec, num_blocks=2, kernel_block_size=_FIA_KERNEL_BLOCK
+    )
+    assert shape[0] == 2 * _KERNEL_PAGES_PER_LOGICAL
+    assert shape[2] == _FIA_KERNEL_BLOCK
+
+    group = _hybrid_kernel_group()
+    assert group.kernel_block_size == _FIA_KERNEL_BLOCK
+    kernel_view = torch.zeros(2 * _KERNEL_PAGES_PER_LOGICAL, 1, _FIA_KERNEL_BLOCK, 16)
+    grouped = group_kernel_blocks(kernel_view, num_blocks=2)
+    assert grouped.shape[:2] == (2, _KERNEL_PAGES_PER_LOGICAL)
+
+    metadata = create_common_attn_metadata(
+        BatchSpec([_HYBRID_LOGICAL_BLOCK], [1]), _HYBRID_LOGICAL_BLOCK, "cpu"
+    )
+    metadata.block_table_tensor = torch.tensor([[3]], dtype=torch.int32)
+    table = group.build_metadata(metadata)
+    assert table.tolist() == [[15, 16, 17, 18, 19]]
+
+    # Unset kernel_block_size leaves the manager table unchanged.
+    unsplit = AttentionGroup(backend, ["layer.0"], spec, 0)
+    unsplit.create_metadata_builders(
+        _VLLM_CONFIG,
+        "cpu",
+        kernel_block_size=None,
+        kv_cache_group=_kv_cache_group(unsplit),
+    )
+    manager_table = torch.tensor([[3]], dtype=torch.int32)
+    assert unsplit.kernel_block_size is None
+    assert unsplit.map_to_kernel_block_table(manager_table) is manager_table
+
+
+def test_640_to_128_tail_tokens_stay_in_last_subpage():
+    """Slot ids stay linear in the 640-token logical block, so a short tail and
+    a write that crosses a 128-token boundary stay inside the mapped subpages."""
+    group = _hybrid_kernel_group()
+    logical_id = 3
+    kernel_pages = group.map_to_kernel_block_table(
+        torch.tensor([[logical_id]], dtype=torch.int32)
+    )[0].tolist()
+    assert kernel_pages == [15, 16, 17, 18, 19]
+
+    def kernel_page_and_offset(pos: int) -> tuple[int, int]:
+        # Worker slot mapping uses the manager block size; kernel pages then
+        # subdivide that linear slot by 128.
+        token_slot = logical_id * _HYBRID_LOGICAL_BLOCK + pos
+        subpage = pos // _FIA_KERNEL_BLOCK
+        return kernel_pages[subpage], token_slot % _FIA_KERNEL_BLOCK
+
+    # Short tail: 100 tokens occupy only the first 128-token subpage.
+    assert kernel_page_and_offset(0) == (kernel_pages[0], 0)
+    assert kernel_page_and_offset(99) == (kernel_pages[0], 99)
+
+    # Cross-page write: tokens 127 and 128 land on consecutive subpages.
+    assert kernel_page_and_offset(127) == (kernel_pages[0], 127)
+    assert kernel_page_and_offset(128) == (kernel_pages[1], 0)
+
+    # 513-token tail: token 512 is the first slot of the last subpage.
+    assert kernel_page_and_offset(512) == (kernel_pages[4], 0)
+    # Full logical block: token 639 is the last slot of the last subpage.
+    assert kernel_page_and_offset(639) == (kernel_pages[4], 127)
+    token_slot = logical_id * _HYBRID_LOGICAL_BLOCK + 639
+    assert token_slot // _FIA_KERNEL_BLOCK == kernel_pages[-1]
+
+
+def test_freeing_640_logical_block_releases_mapped_kernel_pages():
+    """The manager admits and frees 640-token logical blocks. Kernel pages are
+    the five views of that block, so freeing it releases the mapped pages."""
+    spec = _hybrid_attn_spec()
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["layer.0"], spec)],
+    )
+    manager = KVCacheManager(
+        kv_cache_config,
+        max_model_len=2048,
+        scheduler_block_size=_HYBRID_LOGICAL_BLOCK,
+        hash_block_size=_HYBRID_LOGICAL_BLOCK,
+        enable_caching=False,
+    )
+    group = _hybrid_kernel_group()
+    free_before = manager.block_pool.get_num_free_blocks()
+
+    # A 100-token tail still occupies one 640-token logical block.
+    (request,) = create_requests(
+        1, num_tokens=100, block_size=_HYBRID_LOGICAL_BLOCK, max_tokens=1
+    )
+    allocated = manager.allocate_slots(request, 100)
+    assert allocated is not None
+    (logical_ids,) = allocated.get_block_ids()
+    assert len(logical_ids) == 1
+    logical_id = logical_ids[0]
+    kernel_table = group.map_to_kernel_block_table(
+        torch.tensor([[logical_id]], dtype=torch.int32)
+    )
+    mapped_pages = kernel_table[0].tolist()
+    assert mapped_pages == [
+        logical_id * _KERNEL_PAGES_PER_LOGICAL + j
+        for j in range(_KERNEL_PAGES_PER_LOGICAL)
+    ]
+    assert manager.block_pool.get_num_free_blocks() == free_before - 1
+
+    manager.free(request)
+    assert manager.block_pool.get_num_free_blocks() == free_before
+    assert manager.get_block_ids(request.request_id) == ([],)
+
+    # Reusing the logical id remaps the same five kernel pages.
+    (reuse,) = create_requests(
+        1,
+        num_tokens=100,
+        block_size=_HYBRID_LOGICAL_BLOCK,
+        max_tokens=1,
+        req_ids=["reuse"],
+    )
+    reused = manager.allocate_slots(reuse, 100)
+    assert reused is not None
+    (reused_ids,) = reused.get_block_ids()
+    reused_pages = group.map_to_kernel_block_table(
+        torch.tensor([reused_ids], dtype=torch.int32)
+    )[0].tolist()
+    assert reused_pages == [
+        reused_ids[0] * _KERNEL_PAGES_PER_LOGICAL + j
+        for j in range(_KERNEL_PAGES_PER_LOGICAL)
+    ]
 
 
 class _DraftAwareBackend:
